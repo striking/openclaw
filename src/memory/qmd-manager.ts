@@ -144,6 +144,9 @@ export class QmdMemoryManager implements MemorySearchManager {
     await fs.mkdir(this.xdgCacheHome, { recursive: true });
     await fs.mkdir(path.dirname(this.indexPath), { recursive: true });
 
+    // Keep index/cache isolated per agent while reusing shared downloaded models.
+    await this.symlinkSharedModels();
+
     this.bootstrapCollections();
     await this.ensureCollections();
 
@@ -469,6 +472,51 @@ export class QmdMemoryManager implements MemorySearchManager {
     }
   }
 
+  /**
+   * Symlink the default QMD models directory into this agent's isolated cache
+   * so models are shared and not re-downloaded per agent.
+   */
+  private async symlinkSharedModels(): Promise<void> {
+    try {
+      const defaultCacheHome = process.env.XDG_CACHE_HOME
+        ? path.resolve(process.env.XDG_CACHE_HOME)
+        : path.join(os.homedir(), ".cache");
+      const defaultModelsDir = path.join(defaultCacheHome, "qmd", "models");
+      const targetModelsDir = path.join(this.xdgCacheHome, "qmd", "models");
+
+      const stat = await fs.stat(defaultModelsDir).catch((err: unknown) => {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          return null;
+        }
+        throw err;
+      });
+      if (!stat?.isDirectory()) {
+        return;
+      }
+
+      try {
+        await fs.lstat(targetModelsDir);
+        return;
+      } catch {
+        // no-op; create link below
+      }
+
+      try {
+        await fs.symlink(defaultModelsDir, targetModelsDir, "dir");
+      } catch (symlinkErr: unknown) {
+        const code = (symlinkErr as NodeJS.ErrnoException).code;
+        if (process.platform === "win32" && (code === "EPERM" || code === "ENOTSUP")) {
+          await fs.symlink(defaultModelsDir, targetModelsDir, "junction");
+        } else {
+          throw symlinkErr;
+        }
+      }
+      log.debug(`symlinked qmd models: ${defaultModelsDir} → ${targetModelsDir}`);
+    } catch (err) {
+      log.warn(`failed to symlink qmd models directory: ${String(err)}`);
+    }
+  }
+
   private async runQmd(
     args: string[],
     opts?: { timeoutMs?: number },
@@ -709,7 +757,7 @@ export class QmdMemoryManager implements MemorySearchManager {
     const parts = normalized.split(":").filter(Boolean);
     if (
       parts.length >= 2 &&
-      (parts[1] === "group" || parts[1] === "channel" || parts[1] === "dm")
+      (parts[1] === "group" || parts[1] === "channel" || parts[1] === "direct" || parts[1] === "dm")
     ) {
       return parts[0]?.toLowerCase();
     }
